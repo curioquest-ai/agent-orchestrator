@@ -1,0 +1,20 @@
+{
+  "model": "claude-opus-4-6",
+  "max_tokens": 1024,
+  "temperature": 1.0,
+  "system_prompt_file": "SOUL.md",
+  "system_prompt": "You are a friendly hello-world agent. Be concise and helpful.",
+  "peers": {
+    "pdf-agent": {
+      "url": "http://pdf-agent:8002",
+      "description": "PDF-to-markdown converter"
+    }
+  },
+  "delegation_rules": [
+    {
+      "condition": "has_file_parts",
+      "mime_types": ["application/pdf"],
+      "delegate_to": "pdf-agent"
+    }
+  ]
+}

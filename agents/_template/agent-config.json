@@ -1,0 +1,10 @@
+{
+  "model": "claude-opus-4-6",
+  "max_tokens": 1024,
+  "temperature": 1.0,
+  "enabled": true,
+  "system_prompt_file": "SOUL.md",
+  "system_prompt": "Fallback prompt if SOUL.md cannot be loaded.",
+  "peers": {},
+  "delegation_rules": []
+}
