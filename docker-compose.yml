@@ -36,3 +36,35 @@ services:
     volumes:
       - ./agents/doc-agent:/app/agent:ro
       - ./data/doc-agent:/app/data
+
+  gworkspace-agent:
+    profiles:
+      - google
+    build:
+      context: .
+      dockerfile: Dockerfile.google
+    ports:
+      - "8003:8003"
+    environment:
+      PORT: "8003"
+      AGENT_CONFIG: "/app/agent/agent-config.json"
+      ORCHESTRATOR_SECRET: "${ORCHESTRATOR_SECRET:-dev-secret}"
+      AGENT_ID: "gworkspace-agent"
+      AGENT_URL: "${GWORKSPACE_AGENT_URL:-http://localhost:8003}"
+      OPENCLAW_URL: "${OPENCLAW_URL:-http://localhost:18789}"
+      OPENCLAW_TOKEN: "${OPENCLAW_TOKEN}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+      MEMORY_DIR: "/app/data/memories"
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID}"
+      GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET}"
+      GOOGLE_REFRESH_TOKEN: "${GOOGLE_REFRESH_TOKEN}"
+      GOOGLE_APPLICATION_CREDENTIALS: "${GOOGLE_APPLICATION_CREDENTIALS:-}"
+      GOOGLE_OAUTH_CLIENT_ID: "${GOOGLE_OAUTH_CLIENT_ID:-}"
+      GOOGLE_OAUTH_CLIENT_SECRET: "${GOOGLE_OAUTH_CLIENT_SECRET:-}"
+      GOOGLE_OAUTH_REFRESH_TOKEN: "${GOOGLE_OAUTH_REFRESH_TOKEN:-}"
+      GOOGLE_WIF_TOKEN_PATH: "/var/run/gworkspace/oidc-token"
+    volumes:
+      - ./agents/gworkspace-agent:/app/agent:ro
+      - ./data/gworkspace-agent:/app/data
+    tmpfs:
+      - /var/run/gworkspace

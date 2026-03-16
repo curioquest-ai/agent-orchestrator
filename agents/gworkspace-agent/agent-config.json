@@ -1,0 +1,11 @@
+{
+  "model": "claude-sonnet-4-6",
+  "max_tokens": 4096,
+  "temperature": 0.5,
+  "enabled": true,
+  "system_prompt_file": "SOUL.md",
+  "system_prompt": "You are a Google Workspace research assistant. Search and read Gmail, Drive, Docs, and Sheets to answer user queries with source citations.",
+  "api_timeout": 60,
+  "peers": {},
+  "delegation_rules": []
+}

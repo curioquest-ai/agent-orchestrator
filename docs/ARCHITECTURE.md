@@ -34,6 +34,17 @@
 │  │   CSV/XLS/XLSX/XLSB ──►│                                      │ │
 │  └──────────────────────┘  └──────────────────────────────────────┘ │
 │                                                                     │
+│  ┌──────────────────────────────────────────────────────────────┐   │
+│  │  gworkspace-agent :8003                                      │   │
+│  │                                                              │   │
+│  │  claude-sonnet-4-6    Temp: 0.5    Tokens: 4096              │   │
+│  │  Dockerfile.google (python + google-api-python-client)       │   │
+│  │  SOUL: Google Workspace research assistant                   │   │
+│  │  Tools: gmail_search, gmail_read, drive_search, drive_read,  │   │
+│  │         sheets_read, docs_read                               │   │
+│  │  Terminal (no peers)                                         │   │
+│  └──────────────────────────────────────────────────────────────┘   │
+│                                                                     │
 │  All agents share:  subagent.py (single runtime)                    │
 │  Auth:              X-Orchestrator-Secret header                    │
 │  Protocol:          JSON-RPC 2.0 / A2A v1.0                        │
@@ -185,8 +196,10 @@ agents/
 │   ├── USER.md             # Operator context
 │   ├── MEMORY.md           # Operational memory index
 │   └── HEARTBEAT.md        # Periodic task checklist
-└── doc-agent/
-    └── (same structure)
+├── doc-agent/
+│   └── (same structure)
+└── gworkspace-agent/
+    └── (same structure — Google Workspace research assistant)
 ```
 
 **Runtime files** (loaded by subagent.py):
@@ -212,6 +225,16 @@ Both are tracked by mtime and hot-reloaded on next request.
 | `OPENCLAW_URL` | No | `http://localhost:18789` | OpenClaw orchestrator URL |
 | `OPENCLAW_TOKEN` | No | — | Bearer token for OpenClaw registration |
 | `MEMORY_DIR` | No | `/app/data/memories` | Directory for persistent memory files |
+| `GOOGLE_CLIENT_ID` | No | — | Google OAuth2 client ID (for gworkspace-agent) |
+| `GOOGLE_CLIENT_SECRET` | No | — | Google OAuth2 client secret (for gworkspace-agent) |
+| `GOOGLE_REFRESH_TOKEN` | No | — | Google OAuth2 refresh token (for gworkspace-agent) |
+| `GOOGLE_SERVICE_ACCOUNT_FILE` | No | — | Path to Google service account JSON (alternative auth) |
+| `GOOGLE_TOKEN_FILE` | No | — | Path to Google token JSON file (alternative auth) |
+| `GOOGLE_APPLICATION_CREDENTIALS` | No | — | Path to WIF credential config JSON (for WIF auth) |
+| `GOOGLE_OAUTH_CLIENT_ID` | No | — | OAuth Client ID for WIF OIDC token refresh |
+| `GOOGLE_OAUTH_CLIENT_SECRET` | No | — | OAuth Client Secret for WIF OIDC token refresh |
+| `GOOGLE_OAUTH_REFRESH_TOKEN` | No | — | OAuth Refresh Token for WIF OIDC token refresh |
+| `GOOGLE_WIF_TOKEN_PATH` | No | `/var/run/gworkspace/oidc-token` | Path to write OIDC id_token for WIF |
 
 ### agent-config.json Schema
 
@@ -408,10 +431,24 @@ Tasks are stored in-memory (thread-safe dict). **Not persisted** — lost on res
 │  │   :/app/data (rw)  │  │   :/app/data (rw)      │  │
 │  └────────────────────┘  └────────────────────────┘  │
 │                                                      │
+│  ┌────────────────────────┐                          │
+│  │  gworkspace-agent      │                          │
+│  │  Dockerfile.google     │                          │
+│  │  :8003 → 8003          │                          │
+│  │                        │                          │
+│  │  volumes:              │                          │
+│  │   agents/gworkspace-   │                          │
+│  │   agent:/app/agent     │                          │
+│  │   (read-only)          │                          │
+│  │   data/gworkspace-     │                          │
+│  │   agent:/app/data (rw) │                          │
+│  └────────────────────────┘                          │
+│                                                      │
 │  Dockerfiles:                                        │
-│   Dockerfile     — base (python:3.12-slim, no deps)  │
-│   Dockerfile.sdk — SDK-enabled (+ Node.js, claude-agent-sdk) │
-│  Shared: subagent.py                                 │
+│   Dockerfile        — base (python:3.12-slim, no deps) │
+│   Dockerfile.sdk    — SDK-enabled (+ Node.js, claude-agent-sdk) │
+│   Dockerfile.google — Google-enabled (+ google-api-python-client) │
+│  Shared: subagent.py + google_tools.py (conditional)  │
 │  Config: per-agent via volume mount                  │
 │  Hot-reload: edit SOUL.md or config → auto           │
 └──────────────────────────────────────────────────────┘
@@ -563,6 +600,55 @@ Agent-to-agent calls automatically include this header.
 
 ---
 
+## Google Workspace Integration
+
+The gworkspace-agent uses `Dockerfile.google` which includes `google-api-python-client`. Google tools are defined in `google_tools.py` and conditionally imported by `subagent.py`.
+
+### How It Works
+
+```
+subagent.py startup
+       │
+       ├─ try: import google_tools → _HAS_GOOGLE = google_tools_available()
+       └─ except ImportError       → _HAS_GOOGLE = False (base/SDK Dockerfile)
+
+_call_claude() tool loop
+       │
+       ├─ tools = [memory_tool] + (GOOGLE_TOOLS if _HAS_GOOGLE)
+       │
+       └─ tool_use block dispatch:
+              ├─ name == "memory"           → _handle_memory_tool()
+              ├─ name in GOOGLE_TOOL_NAMES  → handle_google_tool()
+              └─ else                       → error
+```
+
+### Google Tools
+
+| Tool | API | Description |
+|---|---|---|
+| `gmail_search` | Gmail v1 | Search emails by query syntax |
+| `gmail_read` | Gmail v1 | Read full email by message ID |
+| `drive_search` | Drive v3 | Search files by name/content/type |
+| `drive_read` | Drive v3 | Read file text (exports Google Docs as text) |
+| `sheets_read` | Sheets v4 | Read spreadsheet data as markdown table |
+| `docs_read` | Drive v3 | Read Google Doc full text (via export) |
+
+### Auth Flow
+
+Four auth paths (priority order):
+1. **Service account** — `GOOGLE_SERVICE_ACCOUNT_FILE` → `service_account.Credentials`
+2. **OAuth2 refresh token** — `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` + `GOOGLE_REFRESH_TOKEN` → `Credentials(refresh_token=...)`
+3. **Token JSON file** — `GOOGLE_TOKEN_FILE` → `Credentials.from_authorized_user_file()`
+4. **Workload Identity Federation** — `GOOGLE_APPLICATION_CREDENTIALS` → ADC with OIDC token refresh
+
+WIF flow: before each API call, `_refresh_oidc_token()` POSTs to Google's token endpoint using `GOOGLE_OAUTH_*` credentials to obtain a fresh `id_token`, writes it to `GOOGLE_WIF_TOKEN_PATH` (default `/var/run/gworkspace/oidc-token` on tmpfs), then `google.auth.default()` reads the WIF credential config which references that token file.
+
+Setup: see `docs/GOOGLE_SETUP.md` for full guide (Option A: OAuth2, Option B: WIF).
+
+All scopes are read-only: `gmail.readonly`, `drive.readonly`, `spreadsheets.readonly`, `documents.readonly`.
+
+---
+
 ## Testing
 
 ```bash
@@ -573,6 +659,7 @@ set -a && source .env && set +a
 ./tests/hello-agent.sh     # Text, legacy, auth
 ./tests/doc-agent.sh        # Document processing (PDF + CSV)
 ./tests/delegation.sh       # Cross-agent delegation + cost rollup
+./tests/gworkspace-agent.sh # Google Workspace (+ conditional API tests)
 ```
 
 ---
@@ -583,7 +670,7 @@ set -a && source .env && set +a
 |---|---|
 | Python stdlib only (core) | Zero dependencies for base agents, single-file deploy |
 | Claude Agent SDK (optional) | Official skills handle XLSX/PDF natively; conditional import with fallback |
-| Two Dockerfiles | `Dockerfile` (base, no deps) for text agents; `Dockerfile.sdk` (Node.js + SDK) for document agents |
+| Three Dockerfiles | `Dockerfile` (base, no deps); `Dockerfile.sdk` (Node.js + SDK); `Dockerfile.google` (google-api-python-client) |
 | Synchronous processing | Simple mental model, adequate for current scale |
 | In-memory task store | No persistence needed yet; agents are stateless workers |
 | mtime-based hot-reload | Edit SOUL.md or config without restart |
@@ -593,3 +680,5 @@ set -a && source .env && set +a
 | Claude Memory Tool (beta) | LLM manages its own memory files autonomously — no custom extraction logic |
 | File-based memory storage | Simple, inspectable, survives restarts via Docker volume mounts |
 | Single `subagent.py` runtime | All agents share the same code; behavior differs via config |
+| Google tools as Claude tools | Claude decides what to fetch based on queries — no custom routing logic |
+| Read-only Google scopes | Safety: agent can search and read but never modify Workspace data |

@@ -24,6 +24,13 @@ try:
 except ImportError:
     _HAS_SDK = False
 
+# Google Workspace tools (available in Google-enabled images)
+try:
+    from google_tools import GOOGLE_TOOLS, GOOGLE_TOOL_NAMES, handle_google_tool, google_tools_available
+    _HAS_GOOGLE = google_tools_available()
+except ImportError:
+    _HAS_GOOGLE = False
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -334,6 +341,8 @@ def _call_claude(content: str | list, config: dict) -> dict:
 
     messages = [{"role": "user", "content": content}]
     tools = [{"type": "memory_20250818", "name": "memory"}]
+    if _HAS_GOOGLE:
+        tools.extend(GOOGLE_TOOLS)
     total_usage = {"input_tokens": 0, "output_tokens": 0}
 
     while True:
@@ -381,7 +390,13 @@ def _call_claude(content: str | list, config: dict) -> dict:
             tool_results = []
             for block in result["content"]:
                 if block["type"] == "tool_use":
-                    output = _handle_memory_tool(block["input"], memories_dir)
+                    name = block.get("name", "")
+                    if name == "memory":
+                        output = _handle_memory_tool(block["input"], memories_dir)
+                    elif _HAS_GOOGLE and name in GOOGLE_TOOL_NAMES:
+                        output = handle_google_tool(name, block["input"])
+                    else:
+                        output = f"Error: unknown tool '{name}'"
                     tool_results.append({
                         "type": "tool_result",
                         "tool_use_id": block["id"],
