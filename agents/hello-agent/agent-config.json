@@ -5,16 +5,26 @@
   "system_prompt_file": "SOUL.md",
   "system_prompt": "You are a friendly hello-world agent. Be concise and helpful.",
   "peers": {
-    "pdf-agent": {
-      "url": "http://pdf-agent:8002",
-      "description": "PDF-to-markdown converter"
+    "doc-agent": {
+      "url": "http://doc-agent:8002",
+      "description": "Document-to-markdown converter (PDF, CSV, XLS, XLSX, XLSB)"
     }
   },
   "delegation_rules": [
     {
       "condition": "has_file_parts",
       "mime_types": ["application/pdf"],
-      "delegate_to": "pdf-agent"
+      "delegate_to": "doc-agent"
+    },
+    {
+      "condition": "has_file_parts",
+      "mime_types": [
+        "text/csv",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-excel.sheet.binary.macroEnabled.12"
+      ],
+      "delegate_to": "doc-agent"
     }
   ]
 }

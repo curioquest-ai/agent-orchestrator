@@ -3,6 +3,6 @@
   "max_tokens": 8192,
   "temperature": 0,
   "system_prompt_file": "SOUL.md",
-  "system_prompt": "Convert the provided PDF document to clean, well-structured markdown.",
+  "system_prompt": "Convert documents to clean, well-structured markdown.",
   "api_timeout": 120
 }

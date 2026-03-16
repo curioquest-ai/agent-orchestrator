@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Tests for agent-to-agent delegation: hello-agent → pdf-agent
+# Tests for agent-to-agent delegation: hello-agent → doc-agent
 # Prerequisites: docker compose up --build -d (both agents running)
 set -euo pipefail
 
 HELLO_URL="${HELLO_AGENT_URL:-http://localhost:8001}"
-PDF_URL="${PDF_AGENT_URL:-http://localhost:8002}"
+DOC_URL="${DOC_AGENT_URL:-http://localhost:8002}"
 SECRET="${ORCHESTRATOR_SECRET:-dev-secret}"
 PASS=0
 FAIL=0
@@ -51,31 +51,43 @@ startxref
 PDFEOF
 }
 
-echo -e "${YELLOW}=== delegation tests (hello-agent → pdf-agent) ===${NC}"
+# Create a test CSV
+create_test_csv() {
+    cat > /tmp/test-delegation.csv << 'CSVEOF'
+Name,Age,City,Score
+Alice,30,New York,95.5
+Bob,25,San Francisco,87.3
+Charlie,35,Chicago,92.1
+CSVEOF
+}
+
+echo -e "${YELLOW}=== delegation tests (hello-agent → doc-agent) ===${NC}"
 echo "Hello-agent: $HELLO_URL"
-echo "PDF-agent:   $PDF_URL"
+echo "Doc-agent:   $DOC_URL"
 echo ""
 
 # Verify both agents are up
 echo "Pre-check: Both agents healthy"
 H1=$(curl -s "$HELLO_URL/health" | jq -r '.ok // empty')
-H2=$(curl -s "$PDF_URL/health" | jq -r '.ok // empty')
+H2=$(curl -s "$DOC_URL/health" | jq -r '.ok // empty')
 if [ "$H1" = "true" ] && [ "$H2" = "true" ]; then
     pass "both agents healthy"
 else
-    fail "pre-check" "hello=$H1 pdf=$H2"
+    fail "pre-check" "hello=$H1 doc=$H2"
     echo "  Cannot run delegation tests without both agents. Exiting."
     exit 1
 fi
 
-# Create test PDF and encode
+# Create test files and encode
 create_test_pdf
+create_test_csv
 PDF_B64=$(base64 -w0 /tmp/test-delegation.pdf 2>/dev/null || base64 /tmp/test-delegation.pdf | tr -d '\n')
+CSV_B64=$(base64 -w0 /tmp/test-delegation.csv 2>/dev/null || base64 /tmp/test-delegation.csv | tr -d '\n')
 
 # --------------------------------------------------------------------------
-# Test 1: PDF sent to hello-agent gets delegated to pdf-agent
+# Test 1: PDF sent to hello-agent gets delegated to doc-agent
 # --------------------------------------------------------------------------
-echo "Test 1: PDF delegation (hello-agent → pdf-agent)"
+echo "Test 1: PDF delegation (hello-agent → doc-agent)"
 RESP=$(a2a_call "$HELLO_URL" "{
     \"jsonrpc\": \"2.0\",
     \"id\": \"deleg-test-1\",
@@ -93,26 +105,26 @@ RESP=$(a2a_call "$HELLO_URL" "{
 
 STATE=$(echo "$RESP" | jq -r '.result.status.state // empty')
 if [ "$STATE" = "completed" ]; then
-    pass "delegation completed successfully"
+    pass "PDF delegation completed successfully"
 else
-    fail "delegation" "state=$STATE, error=$(echo "$RESP" | jq -r '.result.status.message.parts[0].text // .error.message // "unknown"')"
+    fail "PDF delegation" "state=$STATE, error=$(echo "$RESP" | jq -r '.result.status.message.parts[0].text // .error.message // "unknown"')"
     echo "  Full response: $RESP"
 fi
 
 # Check delegation chain
 CHAIN=$(echo "$RESP" | jq -r '.result.status.metadata.usage.delegation_chain // empty')
-if echo "$CHAIN" | jq -e '.[0] == "hello-agent" and .[1] == "pdf-agent"' > /dev/null 2>&1; then
-    pass "delegation_chain: [hello-agent, pdf-agent]"
+if echo "$CHAIN" | jq -e '.[0] == "hello-agent" and .[1] == "doc-agent"' > /dev/null 2>&1; then
+    pass "delegation_chain: [hello-agent, doc-agent]"
 else
     fail "delegation_chain" "got: $CHAIN"
 fi
 
 # Check delegated_to
 DELEGATED=$(echo "$RESP" | jq -r '.result.status.metadata.usage.delegated_to // empty')
-if [ "$DELEGATED" = "pdf-agent" ]; then
-    pass "delegated_to=pdf-agent"
+if [ "$DELEGATED" = "doc-agent" ]; then
+    pass "delegated_to=doc-agent"
 else
-    fail "delegated_to" "expected 'pdf-agent', got '$DELEGATED'"
+    fail "delegated_to" "expected 'doc-agent', got '$DELEGATED'"
 fi
 
 # Check total cost rollup
@@ -135,10 +147,10 @@ fi
 # Check markdown output in artifacts
 ARTIFACT_TEXT=$(echo "$RESP" | jq -r '.result.artifacts[0].parts[0].text // empty')
 if [ -n "$ARTIFACT_TEXT" ]; then
-    pass "markdown output in artifacts"
+    pass "PDF markdown output in artifacts"
     echo "       Preview: ${ARTIFACT_TEXT:0:200}..."
 else
-    fail "artifacts" "missing markdown output"
+    fail "PDF artifacts" "missing markdown output"
 fi
 
 # --------------------------------------------------------------------------
@@ -178,26 +190,26 @@ else
 fi
 
 # --------------------------------------------------------------------------
-# Test 3: On/off toggle — disable pdf-agent, delegation should fail gracefully
+# Test 3: On/off toggle — disable doc-agent, delegation should fail gracefully
 # --------------------------------------------------------------------------
-echo "Test 3: Delegation with disabled pdf-agent"
+echo "Test 3: Delegation with disabled doc-agent"
 
-# Find the pdf-agent config path (works for both Docker and local)
-PDF_CONFIG="${PDF_AGENT_CONFIG:-agents/pdf-agent/agent-config.json}"
-if [ -f "$PDF_CONFIG" ]; then
+# Find the doc-agent config path (works for both Docker and local)
+DOC_CONFIG="${DOC_AGENT_CONFIG:-agents/doc-agent/agent-config.json}"
+if [ -f "$DOC_CONFIG" ]; then
     # Save original and disable
-    cp "$PDF_CONFIG" /tmp/pdf-agent-config-backup.json
-    jq '. + {"enabled": false}' /tmp/pdf-agent-config-backup.json > "$PDF_CONFIG"
+    cp "$DOC_CONFIG" /tmp/doc-agent-config-backup.json
+    jq '. + {"enabled": false}' /tmp/doc-agent-config-backup.json > "$DOC_CONFIG"
 
     # Wait a moment for config hot-reload
     sleep 1
 
-    # Verify pdf-agent reports disabled
-    PDF_STATUS=$(curl -s "$PDF_URL/health" | jq -r '.status // empty')
-    if [ "$PDF_STATUS" = "disabled" ]; then
-        pass "pdf-agent health reports disabled"
+    # Verify doc-agent reports disabled
+    DOC_STATUS=$(curl -s "$DOC_URL/health" | jq -r '.status // empty')
+    if [ "$DOC_STATUS" = "disabled" ]; then
+        pass "doc-agent health reports disabled"
     else
-        fail "disable toggle" "health status=$PDF_STATUS"
+        fail "disable toggle" "health status=$DOC_STATUS"
     fi
 
     # Send PDF to hello-agent — delegation should fail gracefully
@@ -223,25 +235,66 @@ if [ -f "$PDF_CONFIG" ]; then
     fi
 
     # Restore config
-    cp /tmp/pdf-agent-config-backup.json "$PDF_CONFIG"
-    rm -f /tmp/pdf-agent-config-backup.json
+    cp /tmp/doc-agent-config-backup.json "$DOC_CONFIG"
+    rm -f /tmp/doc-agent-config-backup.json
     sleep 1
 
     # Verify restored
-    PDF_STATUS=$(curl -s "$PDF_URL/health" | jq -r '.status // empty')
-    if [ "$PDF_STATUS" = "active" ]; then
-        pass "pdf-agent re-enabled successfully"
+    DOC_STATUS=$(curl -s "$DOC_URL/health" | jq -r '.status // empty')
+    if [ "$DOC_STATUS" = "active" ]; then
+        pass "doc-agent re-enabled successfully"
     else
-        fail "re-enable" "status=$PDF_STATUS"
+        fail "re-enable" "status=$DOC_STATUS"
     fi
 else
-    echo -e "  ${YELLOW}SKIP${NC} on/off test (config file not found at $PDF_CONFIG)"
+    echo -e "  ${YELLOW}SKIP${NC} on/off test (config file not found at $DOC_CONFIG)"
+fi
+
+# --------------------------------------------------------------------------
+# Test 4: CSV delegation (hello-agent → doc-agent)
+# --------------------------------------------------------------------------
+echo "Test 4: CSV delegation (hello-agent → doc-agent)"
+RESP=$(a2a_call "$HELLO_URL" "{
+    \"jsonrpc\": \"2.0\",
+    \"id\": \"deleg-test-4\",
+    \"method\": \"sendMessage\",
+    \"params\": {
+        \"message\": {
+            \"role\": \"user\",
+            \"parts\": [
+                {\"text\": \"Convert this spreadsheet to markdown.\"},
+                {\"file\": {\"bytes\": \"$CSV_B64\", \"mime_type\": \"text/csv\", \"name\": \"test.csv\"}}
+            ]
+        }
+    }
+}")
+
+STATE=$(echo "$RESP" | jq -r '.result.status.state // empty')
+if [ "$STATE" = "completed" ]; then
+    pass "CSV delegation completed successfully"
+else
+    fail "CSV delegation" "state=$STATE, error=$(echo "$RESP" | jq -r '.result.status.message.parts[0].text // .error.message // "unknown"')"
+fi
+
+DELEGATED=$(echo "$RESP" | jq -r '.result.status.metadata.usage.delegated_to // empty')
+if [ "$DELEGATED" = "doc-agent" ]; then
+    pass "CSV delegated_to=doc-agent"
+else
+    fail "CSV delegated_to" "expected 'doc-agent', got '$DELEGATED'"
+fi
+
+ARTIFACT_TEXT=$(echo "$RESP" | jq -r '.result.artifacts[0].parts[0].text // empty')
+if [ -n "$ARTIFACT_TEXT" ]; then
+    pass "CSV markdown output in artifacts"
+    echo "       Preview: ${ARTIFACT_TEXT:0:200}..."
+else
+    fail "CSV artifacts" "missing markdown output"
 fi
 
 # --------------------------------------------------------------------------
 # Cleanup
 # --------------------------------------------------------------------------
-rm -f /tmp/test-delegation.pdf
+rm -f /tmp/test-delegation.pdf /tmp/test-delegation.csv
 
 # --------------------------------------------------------------------------
 # Summary

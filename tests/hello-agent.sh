@@ -146,6 +146,64 @@ else
 fi
 
 # --------------------------------------------------------------------------
+# Test 6: Memory persistence
+# --------------------------------------------------------------------------
+echo "Test 6: Memory persistence"
+# Send message that should trigger memory save
+RESP=$(a2a_call '{
+    "jsonrpc": "2.0",
+    "id": "test-memory-1",
+    "method": "sendMessage",
+    "params": {
+        "message": {
+            "role": "user",
+            "parts": [{"text": "Please remember that my favorite color is blue. Save this to your memory."}]
+        }
+    }
+}')
+
+STATE=$(echo "$RESP" | jq -r '.result.status.state // empty')
+if [ "$STATE" = "completed" ]; then
+    pass "memory save request completed"
+else
+    fail "memory save request" "expected 'completed', got '$STATE'"
+fi
+
+# Check that memory files were created on disk
+sleep 1
+if ls data/hello-agent/memories/* 2>/dev/null | head -1 > /dev/null; then
+    MCOUNT=$(ls data/hello-agent/memories/ | wc -l)
+    pass "memory file(s) created on disk ($MCOUNT file(s))"
+else
+    fail "memory files" "no files found in data/hello-agent/memories/"
+fi
+
+# Send follow-up to verify memory recall
+RESP=$(a2a_call '{
+    "jsonrpc": "2.0",
+    "id": "test-memory-2",
+    "method": "sendMessage",
+    "params": {
+        "message": {
+            "role": "user",
+            "parts": [{"text": "What is my favorite color? Check your memory."}]
+        }
+    }
+}')
+
+STATE=$(echo "$RESP" | jq -r '.result.status.state // empty')
+if [ "$STATE" = "completed" ]; then
+    RECALL_TEXT=$(echo "$RESP" | jq -r '.result.artifacts[0].parts[0].text // empty' | tr '[:upper:]' '[:lower:]')
+    if echo "$RECALL_TEXT" | grep -q "blue"; then
+        pass "memory recall contains 'blue'"
+    else
+        fail "memory recall" "response does not mention 'blue': ${RECALL_TEXT:0:100}"
+    fi
+else
+    fail "memory recall" "expected 'completed', got '$STATE'"
+fi
+
+# --------------------------------------------------------------------------
 # Summary
 # --------------------------------------------------------------------------
 echo ""

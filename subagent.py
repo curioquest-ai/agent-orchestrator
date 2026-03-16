@@ -6,6 +6,7 @@ using only Python stdlib. Uses the Anthropic Messages API for responses.
 Keeps OpenClaw self-registration as an extra.
 """
 
+import asyncio
 import base64
 import json
 import os
@@ -15,6 +16,13 @@ import urllib.error
 import uuid
 from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
+# Agent SDK (available in SDK-enabled images)
+try:
+    from claude_agent_sdk import query as sdk_query, ClaudeAgentOptions, ResultMessage
+    _HAS_SDK = True
+except ImportError:
+    _HAS_SDK = False
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -151,57 +159,300 @@ def _load_config() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Memory tool handler
+# ---------------------------------------------------------------------------
+
+def _safe_memory_path(memories_dir: str, file_path: str) -> str | None:
+    """Resolve file_path within memories_dir, rejecting traversal attempts."""
+    if not file_path:
+        return None
+    # Reject obvious traversal patterns
+    for pattern in ("..", "%2e", "%2E"):
+        if pattern in file_path:
+            return None
+    resolved = os.path.normpath(os.path.join(memories_dir, file_path))
+    if not resolved.startswith(os.path.normpath(memories_dir) + os.sep) and resolved != os.path.normpath(memories_dir):
+        return None
+    return resolved
+
+
+def _handle_memory_tool(tool_input: dict, memories_dir: str) -> str:
+    """Handle a Claude memory tool call. Returns the tool output string."""
+    command = tool_input.get("command", "")
+
+    try:
+        if command == "view":
+            path = tool_input.get("path", ".")
+            resolved = _safe_memory_path(memories_dir, path)
+            if resolved is None:
+                return "Error: invalid path"
+            if not os.path.exists(resolved):
+                return "Error: path does not exist"
+            if os.path.isdir(resolved):
+                entries = sorted(os.listdir(resolved))
+                if not entries:
+                    return "(empty directory)"
+                return "\n".join(entries)
+            else:
+                with open(resolved) as f:
+                    lines = f.readlines()
+                result = []
+                for i, line in enumerate(lines, 1):
+                    result.append(f"{i}\t{line.rstrip()}")
+                return "\n".join(result) if result else "(empty file)"
+
+        elif command == "create":
+            file_path = tool_input.get("file_path", "")
+            content = tool_input.get("content", "")
+            resolved = _safe_memory_path(memories_dir, file_path)
+            if resolved is None:
+                return "Error: invalid path"
+            os.makedirs(os.path.dirname(resolved), exist_ok=True)
+            with open(resolved, "w") as f:
+                f.write(content)
+            return f"Created {file_path}"
+
+        elif command == "str_replace":
+            file_path = tool_input.get("file_path", "")
+            old_str = tool_input.get("old_str", "")
+            new_str = tool_input.get("new_str", "")
+            resolved = _safe_memory_path(memories_dir, file_path)
+            if resolved is None or not os.path.isfile(resolved):
+                return "Error: file not found"
+            with open(resolved) as f:
+                text = f.read()
+            if old_str not in text:
+                return "Error: old_str not found in file"
+            text = text.replace(old_str, new_str, 1)
+            with open(resolved, "w") as f:
+                f.write(text)
+            return f"Updated {file_path}"
+
+        elif command == "insert":
+            file_path = tool_input.get("file_path", "")
+            insert_line = tool_input.get("insert_line", 0)
+            new_str = tool_input.get("new_str", "")
+            resolved = _safe_memory_path(memories_dir, file_path)
+            if resolved is None or not os.path.isfile(resolved):
+                return "Error: file not found"
+            with open(resolved) as f:
+                lines = f.readlines()
+            lines.insert(insert_line, new_str + "\n")
+            with open(resolved, "w") as f:
+                f.writelines(lines)
+            return f"Inserted at line {insert_line} in {file_path}"
+
+        elif command == "delete":
+            file_path = tool_input.get("file_path", "")
+            resolved = _safe_memory_path(memories_dir, file_path)
+            if resolved is None or not os.path.isfile(resolved):
+                return "Error: file not found"
+            os.remove(resolved)
+            return f"Deleted {file_path}"
+
+        elif command == "rename":
+            old_path = tool_input.get("old_path", "")
+            new_path = tool_input.get("new_path", "")
+            resolved_old = _safe_memory_path(memories_dir, old_path)
+            resolved_new = _safe_memory_path(memories_dir, new_path)
+            if resolved_old is None or resolved_new is None:
+                return "Error: invalid path"
+            if not os.path.exists(resolved_old):
+                return "Error: source not found"
+            os.makedirs(os.path.dirname(resolved_new), exist_ok=True)
+            os.rename(resolved_old, resolved_new)
+            return f"Renamed {old_path} → {new_path}"
+
+        else:
+            return f"Error: unknown command '{command}'"
+
+    except OSError as exc:
+        return f"Error: {exc}"
+
+
+def _read_memories_as_context(memories_dir: str) -> str:
+    """Read all memory files and return as context string for system prompt injection."""
+    if not os.path.isdir(memories_dir):
+        return ""
+    files = []
+    for name in sorted(os.listdir(memories_dir)):
+        path = os.path.join(memories_dir, name)
+        if os.path.isfile(path):
+            try:
+                with open(path) as f:
+                    files.append(f"--- {name} ---\n{f.read().strip()}")
+            except OSError:
+                continue
+    if not files:
+        return ""
+    return "\n\n<memories>\n" + "\n\n".join(files) + "\n</memories>"
+
+
+# ---------------------------------------------------------------------------
 # Claude API caller
 # ---------------------------------------------------------------------------
 
-def _call_claude(content: str | list, config: dict) -> dict:
-    """Call the Anthropic Messages API and return text + usage metadata.
-
-    ``content`` may be a plain string or a list of content blocks (text,
-    document, etc.) — the Messages API accepts both forms.
-
-    Returns ``{"text": str, "usage": dict, "model": str}``.
-    """
+def _api_call(body: dict, config: dict, beta_header: bool = False) -> dict:
+    """Make a single HTTP call to the Anthropic Messages API."""
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
         raise RuntimeError("ANTHROPIC_API_KEY environment variable is not set")
 
-    body: dict = {
-        "model": config["model"],
-        "max_tokens": config["max_tokens"],
-        "messages": [{"role": "user", "content": content}],
-    }
-
-    if config.get("system_prompt"):
-        body["system"] = config["system_prompt"]
-    if config.get("temperature") is not None:
-        body["temperature"] = config["temperature"]
-    if config.get("top_p") is not None:
-        body["top_p"] = config["top_p"]
-    if config.get("top_k") is not None:
-        body["top_k"] = config["top_k"]
-
     payload = json.dumps(body).encode()
+
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+    if beta_header:
+        headers["anthropic-beta"] = "context-management-2025-06-27"
 
     req = urllib.request.Request(
         "https://api.anthropic.com/v1/messages",
         data=payload,
-        headers={
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
+        headers=headers,
         method="POST",
     )
 
     with urllib.request.urlopen(req, timeout=config.get("api_timeout", 30)) as resp:
-        result = json.loads(resp.read())
+        return json.loads(resp.read())
 
-    return {
-        "text": result["content"][0]["text"],
-        "usage": result.get("usage", {}),
-        "model": result.get("model", config["model"]),
-    }
+
+def _call_claude(content: str | list, config: dict) -> dict:
+    """Call the Anthropic Messages API with memory tool support.
+
+    ``content`` may be a plain string or a list of content blocks (text,
+    document, etc.) — the Messages API accepts both forms.
+
+    Loops to handle memory tool calls before returning the final text response.
+
+    Returns ``{"text": str, "usage": dict, "model": str}``.
+    """
+    memories_dir = os.environ.get("MEMORY_DIR", "/app/data/memories")
+    os.makedirs(memories_dir, exist_ok=True)
+
+    messages = [{"role": "user", "content": content}]
+    tools = [{"type": "memory_20250818", "name": "memory"}]
+    total_usage = {"input_tokens": 0, "output_tokens": 0}
+
+    while True:
+        body: dict = {
+            "model": config["model"],
+            "max_tokens": config["max_tokens"],
+            "messages": messages,
+            "tools": tools,
+        }
+
+        if config.get("system_prompt"):
+            body["system"] = config["system_prompt"]
+        if config.get("temperature") is not None:
+            body["temperature"] = config["temperature"]
+        if config.get("top_p") is not None:
+            body["top_p"] = config["top_p"]
+        if config.get("top_k") is not None:
+            body["top_k"] = config["top_k"]
+
+        result = _api_call(body, config, beta_header=True)
+
+        # Accumulate usage
+        for k in total_usage:
+            total_usage[k] += result.get("usage", {}).get(k, 0)
+
+        stop_reason = result.get("stop_reason", "end_turn")
+
+        if stop_reason == "end_turn":
+            text = ""
+            for block in result.get("content", []):
+                if block.get("type") == "text":
+                    text = block["text"]
+                    break
+            return {
+                "text": text,
+                "usage": total_usage,
+                "model": result.get("model", config["model"]),
+            }
+
+        if stop_reason == "tool_use":
+            # Append assistant message with all content blocks
+            messages.append({"role": "assistant", "content": result["content"]})
+
+            # Handle each tool call
+            tool_results = []
+            for block in result["content"]:
+                if block["type"] == "tool_use":
+                    output = _handle_memory_tool(block["input"], memories_dir)
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block["id"],
+                        "content": output,
+                    })
+            messages.append({"role": "user", "content": tool_results})
+        else:
+            # Unexpected stop reason — extract whatever text we can
+            text = ""
+            for block in result.get("content", []):
+                if block.get("type") == "text":
+                    text = block["text"]
+                    break
+            return {
+                "text": text,
+                "usage": total_usage,
+                "model": result.get("model", config["model"]),
+            }
+
+
+def _call_claude_sdk(prompt: str, config: dict) -> dict:
+    """Call Claude via Agent SDK with skills support. Returns {text, usage, model}."""
+
+    tools = ["Read", "Bash", "Skill"]
+
+    options = ClaudeAgentOptions(
+        cwd="/app",
+        model=config["model"],
+        max_tokens=config["max_tokens"],
+        setting_sources=["project"],
+        allowed_tools=tools,
+    )
+
+    if config.get("system_prompt"):
+        options.system_prompt = config["system_prompt"]
+
+    result_text = ""
+    usage_meta = {}
+    model = config["model"]
+
+    async def _run():
+        nonlocal result_text, usage_meta, model
+        async for message in sdk_query(prompt=prompt, options=options):
+            if isinstance(message, ResultMessage):
+                result_text = message.result or ""
+                usage_meta = {
+                    "input_tokens": getattr(message, 'usage', {}).get('input_tokens', 0),
+                    "output_tokens": getattr(message, 'usage', {}).get('output_tokens', 0),
+                }
+                model = getattr(message, 'model', config["model"]) or config["model"]
+
+    asyncio.run(_run())
+
+    return {"text": result_text, "usage": usage_meta, "model": model}
+
+
+def _build_file_prompt(user_message: dict, config: dict) -> str:
+    """Prepare a prompt for SDK by writing files to /tmp and referencing them."""
+    parts = []
+    for part in user_message.get("parts", []):
+        if "text" in part:
+            parts.append(part["text"])
+        elif "file" in part:
+            f = part["file"]
+            name = f.get("name", "document")
+            path = f"/tmp/{name}"
+            raw = base64.b64decode(f["bytes"])
+            with open(path, "wb") as fh:
+                fh.write(raw)
+            parts.append(f"Process the file at {path}")
+    return "\n".join(parts) if parts else "Process the provided document."
 
 
 # ---------------------------------------------------------------------------
@@ -332,8 +583,21 @@ def _process_message(user_message: dict) -> tuple[str, list, str | None, dict]:
 
     config = _load_config()
 
+    # Inject memory context for SDK path (SDK doesn't support memory tool directly)
+    if has_file and _HAS_SDK:
+        memories_dir = os.environ.get("MEMORY_DIR", "/app/data/memories")
+        memory_context = _read_memories_as_context(memories_dir)
+        if memory_context:
+            config = dict(config)  # don't mutate cached
+            config["system_prompt"] = config.get("system_prompt", "") + memory_context
+
     try:
-        claude_result = _call_claude(content, config)
+        if has_file and _HAS_SDK:
+            # SDK + skills handle the document natively
+            prompt = _build_file_prompt(user_message, config)
+            claude_result = _call_claude_sdk(prompt, config)
+        else:
+            claude_result = _call_claude(content, config)
     except Exception as exc:
         return "", [], str(exc), {}
 
@@ -663,7 +927,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                 "ok": enabled,
                 "id": AGENT_ID,
                 "status": "active" if enabled else "disabled",
-                "capabilities": ["text", "pdf"],
+                "capabilities": ["text", "pdf", "csv", "xls", "xlsx", "xlsb"],
             })
         else:
             self._send_json(404, {"error": "not found"})
@@ -754,8 +1018,17 @@ class AgentHandler(BaseHTTPRequestHandler):
                     return
                 # Detect mime type from file name
                 mime = "application/pdf"  # default
-                if file_name.lower().endswith((".png", ".jpg", ".jpeg")):
+                lower = file_name.lower()
+                if lower.endswith((".png", ".jpg", ".jpeg")):
                     mime = "image/" + file_name.rsplit(".", 1)[-1].lower()
+                elif lower.endswith(".csv"):
+                    mime = "text/csv"
+                elif lower.endswith(".xls"):
+                    mime = "application/vnd.ms-excel"
+                elif lower.endswith(".xlsx"):
+                    mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                elif lower.endswith(".xlsb"):
+                    mime = "application/vnd.ms-excel.sheet.binary.macroEnabled.12"
                 parts.append({"file": {"bytes": b64_data, "mime_type": mime, "name": file_name}})
             except Exception as exc:
                 self._send_json(500, {"error": f"File download failed: {exc}"})

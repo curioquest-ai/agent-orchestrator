@@ -12,21 +12,27 @@ services:
       OPENCLAW_URL: "${OPENCLAW_URL:-http://localhost:18789}"
       OPENCLAW_TOKEN: "${OPENCLAW_TOKEN}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+      MEMORY_DIR: "/app/data/memories"
     volumes:
       - ./agents/hello-agent:/app/agent:ro
+      - ./data/hello-agent:/app/data
 
-  pdf-agent:
-    build: .
+  doc-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.sdk
     ports:
       - "8002:8002"
     environment:
       PORT: "8002"
       AGENT_CONFIG: "/app/agent/agent-config.json"
       ORCHESTRATOR_SECRET: "${ORCHESTRATOR_SECRET:-dev-secret}"
-      AGENT_ID: "pdf-agent"
-      AGENT_URL: "${PDF_AGENT_URL:-http://localhost:8002}"
+      AGENT_ID: "doc-agent"
+      AGENT_URL: "${DOC_AGENT_URL:-http://localhost:8002}"
       OPENCLAW_URL: "${OPENCLAW_URL:-http://localhost:18789}"
       OPENCLAW_TOKEN: "${OPENCLAW_TOKEN}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+      MEMORY_DIR: "/app/data/memories"
     volumes:
-      - ./agents/pdf-agent:/app/agent:ro
+      - ./agents/doc-agent:/app/agent:ro
+      - ./data/doc-agent:/app/data

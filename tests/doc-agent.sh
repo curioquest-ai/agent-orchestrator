@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Tests for pdf-agent (port 8002)
+# Tests for doc-agent (port 8002)
 # Prerequisites: docker compose up --build -d
 set -euo pipefail
 
-BASE_URL="${PDF_AGENT_URL:-http://localhost:8002}"
+BASE_URL="${DOC_AGENT_URL:-http://localhost:8002}"
 SECRET="${ORCHESTRATOR_SECRET:-dev-secret}"
 PASS=0
 FAIL=0
@@ -48,13 +48,25 @@ startxref
 PDFEOF
 }
 
-echo -e "${YELLOW}=== pdf-agent tests ===${NC}"
+# Create a test CSV
+create_test_csv() {
+    cat > /tmp/test-agent.csv << 'CSVEOF'
+Name,Age,City,Score
+Alice,30,New York,95.5
+Bob,25,San Francisco,87.3
+Charlie,35,Chicago,92.1
+CSVEOF
+}
+
+echo -e "${YELLOW}=== doc-agent tests ===${NC}"
 echo "Target: $BASE_URL"
 echo ""
 
-# Create test PDF and encode
+# Create test files and encode
 create_test_pdf
+create_test_csv
 PDF_B64=$(base64 -w0 /tmp/test-agent.pdf 2>/dev/null || base64 /tmp/test-agent.pdf | tr -d '\n')
+CSV_B64=$(base64 -w0 /tmp/test-agent.csv 2>/dev/null || base64 /tmp/test-agent.csv | tr -d '\n')
 
 # --------------------------------------------------------------------------
 # Test 1: Health check
@@ -68,10 +80,10 @@ else
 fi
 
 ID=$(echo "$RESP" | jq -r '.id // empty')
-if [ "$ID" = "pdf-agent" ]; then
-    pass "health shows id=pdf-agent"
+if [ "$ID" = "doc-agent" ]; then
+    pass "health shows id=doc-agent"
 else
-    fail "health id" "expected 'pdf-agent', got '$ID'"
+    fail "health id" "expected 'doc-agent', got '$ID'"
 fi
 
 # --------------------------------------------------------------------------
@@ -80,10 +92,10 @@ fi
 echo "Test 2: Agent card"
 RESP=$(curl -s "$BASE_URL/.well-known/agent-card.json")
 NAME=$(echo "$RESP" | jq -r '.name // empty')
-if [ "$NAME" = "pdf-agent" ]; then
-    pass "agent card name=pdf-agent"
+if [ "$NAME" = "doc-agent" ]; then
+    pass "agent card name=doc-agent"
 else
-    fail "agent card" "expected name 'pdf-agent', got '$NAME'"
+    fail "agent card" "expected name 'doc-agent', got '$NAME'"
 fi
 
 # --------------------------------------------------------------------------
@@ -92,7 +104,7 @@ fi
 echo "Test 3: PDF with text instruction"
 RESP=$(a2a_call "{
     \"jsonrpc\": \"2.0\",
-    \"id\": \"pdf-test-1\",
+    \"id\": \"doc-test-1\",
     \"method\": \"sendMessage\",
     \"params\": {
         \"message\": {
@@ -114,11 +126,10 @@ fi
 
 ARTIFACT_TEXT=$(echo "$RESP" | jq -r '.result.artifacts[0].parts[0].text // empty')
 if [ -n "$ARTIFACT_TEXT" ]; then
-    pass "artifact has markdown output"
-    # Show first 200 chars of markdown
+    pass "PDF artifact has markdown output"
     echo "       Output preview: ${ARTIFACT_TEXT:0:200}..."
 else
-    fail "artifact" "missing text output"
+    fail "PDF artifact" "missing text output"
 fi
 
 # Check usage metadata
@@ -127,9 +138,9 @@ if [ -n "$INPUT_TOK" ] && [ "$INPUT_TOK" != "null" ]; then
     OUTPUT_TOK=$(echo "$RESP" | jq -r '.result.status.metadata.usage.output_tokens')
     COST=$(echo "$RESP" | jq -r '.result.status.metadata.usage.estimated_cost_usd')
     MODEL=$(echo "$RESP" | jq -r '.result.status.metadata.usage.model')
-    pass "usage: in=$INPUT_TOK out=$OUTPUT_TOK cost=\$$COST model=$MODEL"
+    pass "PDF usage: in=$INPUT_TOK out=$OUTPUT_TOK cost=\$$COST model=$MODEL"
 else
-    fail "usage metadata" "missing"
+    fail "PDF usage metadata" "missing"
 fi
 
 # --------------------------------------------------------------------------
@@ -138,7 +149,7 @@ fi
 echo "Test 4: PDF file-only (no text part)"
 RESP=$(a2a_call "{
     \"jsonrpc\": \"2.0\",
-    \"id\": \"pdf-test-2\",
+    \"id\": \"doc-test-2\",
     \"method\": \"sendMessage\",
     \"params\": {
         \"message\": {
@@ -154,16 +165,61 @@ STATE=$(echo "$RESP" | jq -r '.result.status.state // empty')
 if [ "$STATE" = "completed" ]; then
     pass "file-only PDF conversion completed (default prompt used)"
 else
-    fail "file-only" "state=$STATE"
+    fail "file-only PDF" "state=$STATE"
 fi
 
 # --------------------------------------------------------------------------
-# Test 5: Text-only message (no PDF)
+# Test 5: CSV with text instruction
 # --------------------------------------------------------------------------
-echo "Test 5: Text-only message"
+echo "Test 5: CSV with text instruction"
+RESP=$(a2a_call "{
+    \"jsonrpc\": \"2.0\",
+    \"id\": \"doc-test-3\",
+    \"method\": \"sendMessage\",
+    \"params\": {
+        \"message\": {
+            \"role\": \"user\",
+            \"parts\": [
+                {\"text\": \"Convert this spreadsheet to markdown.\"},
+                {\"file\": {\"bytes\": \"$CSV_B64\", \"mime_type\": \"text/csv\", \"name\": \"test.csv\"}}
+            ]
+        }
+    }
+}")
+
+STATE=$(echo "$RESP" | jq -r '.result.status.state // empty')
+if [ "$STATE" = "completed" ]; then
+    pass "CSV conversion completed"
+else
+    fail "CSV conversion" "state=$STATE, error=$(echo "$RESP" | jq -r '.result.status.message.parts[0].text // .error.message // "unknown"')"
+fi
+
+ARTIFACT_TEXT=$(echo "$RESP" | jq -r '.result.artifacts[0].parts[0].text // empty')
+if [ -n "$ARTIFACT_TEXT" ]; then
+    pass "CSV artifact has markdown output"
+    echo "       Output preview: ${ARTIFACT_TEXT:0:200}..."
+else
+    fail "CSV artifact" "missing text output"
+fi
+
+# Check usage metadata
+INPUT_TOK=$(echo "$RESP" | jq -r '.result.status.metadata.usage.input_tokens // empty')
+if [ -n "$INPUT_TOK" ] && [ "$INPUT_TOK" != "null" ]; then
+    OUTPUT_TOK=$(echo "$RESP" | jq -r '.result.status.metadata.usage.output_tokens')
+    COST=$(echo "$RESP" | jq -r '.result.status.metadata.usage.estimated_cost_usd')
+    MODEL=$(echo "$RESP" | jq -r '.result.status.metadata.usage.model')
+    pass "CSV usage: in=$INPUT_TOK out=$OUTPUT_TOK cost=\$$COST model=$MODEL"
+else
+    fail "CSV usage metadata" "missing"
+fi
+
+# --------------------------------------------------------------------------
+# Test 6: Text-only message (no document)
+# --------------------------------------------------------------------------
+echo "Test 6: Text-only message"
 RESP=$(a2a_call '{
     "jsonrpc": "2.0",
-    "id": "pdf-test-3",
+    "id": "doc-test-4",
     "method": "sendMessage",
     "params": {
         "message": {
@@ -181,9 +237,9 @@ else
 fi
 
 # --------------------------------------------------------------------------
-# Test 6: getTask retrieval
+# Test 7: getTask retrieval
 # --------------------------------------------------------------------------
-echo "Test 6: getTask retrieval"
+echo "Test 7: getTask retrieval"
 TASK_ID=$(echo "$RESP" | jq -r '.result.id // empty')
 if [ -n "$TASK_ID" ]; then
     RESP2=$(a2a_call "{
@@ -205,7 +261,7 @@ fi
 # --------------------------------------------------------------------------
 # Cleanup
 # --------------------------------------------------------------------------
-rm -f /tmp/test-agent.pdf
+rm -f /tmp/test-agent.pdf /tmp/test-agent.csv
 
 # --------------------------------------------------------------------------
 # Summary

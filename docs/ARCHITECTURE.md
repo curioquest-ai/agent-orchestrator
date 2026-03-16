@@ -1,7 +1,7 @@
 # Agent Orchestrator — Architecture
 
 > Multi-agent swarm architecture built on the A2A (Agent-to-Agent) protocol.
-> Python stdlib only. No external dependencies.
+> Core runtime is Python stdlib only. SDK-enabled agents use Claude Agent SDK for skills.
 
 ---
 
@@ -19,24 +19,25 @@
 ┌─────────────────────────────────────────────────────────────────────┐
 │                     AGENT SWARM (Docker Compose)                    │
 │                                                                     │
-│  ┌───────────────────────────┐    ┌───────────────────────────────┐ │
-│  │      hello-agent :8001    │    │       pdf-agent :8002         │ │
-│  │                           │    │                               │ │
-│  │  Model: claude-opus-4-6   │    │  Model: claude-sonnet-4-6    │ │
-│  │  Temp:  1.0               │    │  Temp:  0                    │ │
-│  │  Tokens: 1024             │    │  Tokens: 8192                │ │
-│  │                           │    │  Timeout: 120s               │ │
-│  │  SOUL.md: friendly chat   │    │  SOUL.md: PDF→markdown       │ │
-│  │                           │    │                               │ │
-│  │  Delegation Rules:        │    │  No delegation (terminal)    │ │
-│  │   PDF ──────────────────────────►                              │ │
-│  │   (has_file_parts +       │    │                               │ │
-│  │    application/pdf)       │    │                               │ │
-│  └───────────────────────────┘    └───────────────────────────────┘ │
+│  ┌──────────────────────┐  ┌──────────────────────────────────────┐ │
+│  │  hello-agent :8001   │  │  doc-agent :8002                    │ │
+│  │                      │  │                                      │ │
+│  │  claude-opus-4-6     │  │  claude-sonnet-4-6                  │ │
+│  │  Temp: 1.0           │  │  Temp: 0                            │ │
+│  │  Tokens: 1024        │  │  Tokens: 8192                      │ │
+│  │  Dockerfile (base)   │  │  Dockerfile.sdk                    │ │
+│  │                      │  │  (PDF + XLSX skills)               │ │
+│  │  SOUL: friendly chat │  │  SOUL: document→markdown           │ │
+│  │                      │  │                                      │ │
+│  │  Delegation Rules:   │  │  Terminal (no peers)                │ │
+│  │   PDF ─────────────────►│                                      │ │
+│  │   CSV/XLS/XLSX/XLSB ──►│                                      │ │
+│  └──────────────────────┘  └──────────────────────────────────────┘ │
 │                                                                     │
 │  All agents share:  subagent.py (single runtime)                    │
 │  Auth:              X-Orchestrator-Secret header                    │
 │  Protocol:          JSON-RPC 2.0 / A2A v1.0                        │
+│  SDK agents:        Claude Agent SDK + project skills (.claude/skills/) │
 └─────────────────────────────────────────────────────────────────────┘
                            │
                            ▼
@@ -73,10 +74,10 @@ hello-agent :8001
   │    │    └─ POST api.anthropic.com/v1/messages
   │    └─ Return text + usage
   │
-  └─► {"output": "Hi there! 👋", "usage": {...}}
+  └─► {"output": "Hi there!", "usage": {...}}
 ```
 
-### PDF Delegation (hello-agent → pdf-agent)
+### PDF Delegation (hello-agent → doc-agent)
 
 ```
 Client
@@ -91,15 +92,15 @@ hello-agent :8001
   │    ├─ Build parts: [{"text": ...}, {"file": {"bytes": ..., "mime_type": "application/pdf"}}]
   │    └─ Bridge to _handle_send_message()
   │
-  ├─ _check_delegation() → "pdf-agent" (has_file_parts + application/pdf)
+  ├─ _check_delegation() → "doc-agent" (has_file_parts + application/pdf)
   │
-  ├─ _delegate_to_peer("pdf-agent", message, config)
+  ├─ _delegate_to_peer("doc-agent", message, config)
   │    │
-  │    │  A2A JSON-RPC POST http://pdf-agent:8002/
+  │    │  A2A JSON-RPC POST http://doc-agent:8002/
   │    │  X-Orchestrator-Secret: ***
   │    │  X-A2A-Delegation-Depth: 1
   │    ▼
-  │  pdf-agent :8002
+  │  doc-agent :8002
   │    ├─ _handle_send_message()
   │    ├─ _check_delegation() → None (no rules)
   │    ├─ _process_message()
@@ -110,11 +111,11 @@ hello-agent :8001
   │    └─► A2A task response {status: completed, artifacts: [...]}
   │
   ├─ Extract peer artifacts + build delegation metadata
-  │    ├─ delegation_chain: ["hello-agent", "pdf-agent"]
+  │    ├─ delegation_chain: ["hello-agent", "doc-agent"]
   │    ├─ delegated_usage: {tokens, cost, model}
   │    └─ total_estimated_cost_usd
   │
-  └─► {"output": "<markdown>", "usage": {delegated_to: "pdf-agent", ...}}
+  └─► {"output": "<markdown>", "usage": {delegated_to: "doc-agent", ...}}
 ```
 
 ### A2A Native Flow (JSON-RPC 2.0)
@@ -184,7 +185,7 @@ agents/
 │   ├── USER.md             # Operator context
 │   ├── MEMORY.md           # Operational memory index
 │   └── HEARTBEAT.md        # Periodic task checklist
-└── pdf-agent/
+└── doc-agent/
     └── (same structure)
 ```
 
@@ -210,6 +211,7 @@ Both are tracked by mtime and hot-reloaded on next request.
 | `AGENT_URL` | No | `http://localhost:8001` | Public URL for self-registration |
 | `OPENCLAW_URL` | No | `http://localhost:18789` | OpenClaw orchestrator URL |
 | `OPENCLAW_TOKEN` | No | — | Bearer token for OpenClaw registration |
+| `MEMORY_DIR` | No | `/app/data/memories` | Directory for persistent memory files |
 
 ### agent-config.json Schema
 
@@ -225,16 +227,26 @@ Both are tracked by mtime and hot-reloaded on next request.
   "system_prompt_file": "SOUL.md",
   "system_prompt": "fallback if file missing",
   "peers": {
-    "pdf-agent": {
-      "url": "http://pdf-agent:8002",
-      "description": "PDF-to-markdown converter"
+    "doc-agent": {
+      "url": "http://doc-agent:8002",
+      "description": "Document-to-markdown converter (PDF, CSV, XLS, XLSX, XLSB)"
     }
   },
   "delegation_rules": [
     {
       "condition": "has_file_parts",
       "mime_types": ["application/pdf"],
-      "delegate_to": "pdf-agent"
+      "delegate_to": "doc-agent"
+    },
+    {
+      "condition": "has_file_parts",
+      "mime_types": [
+        "text/csv",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-excel.sheet.binary.macroEnabled.12"
+      ],
+      "delegate_to": "doc-agent"
     }
   ]
 }
@@ -279,8 +291,8 @@ Delegation responses include full cost tracking:
 
 ```json
 {
-  "delegated_to": "pdf-agent",
-  "delegation_chain": ["hello-agent", "pdf-agent"],
+  "delegated_to": "doc-agent",
+  "delegation_chain": ["hello-agent", "doc-agent"],
   "delegated_usage": {
     "input_tokens": 1500,
     "output_tokens": 3200,
@@ -311,6 +323,10 @@ Supported mime detection:
 - `.pdf` → `application/pdf` (default)
 - `.png` → `image/png`
 - `.jpg` / `.jpeg` → `image/jpg` / `image/jpeg`
+- `.csv` → `text/csv`
+- `.xls` → `application/vnd.ms-excel`
+- `.xlsx` → `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`
+- `.xlsb` → `application/vnd.ms-excel.sheet.binary.macroEnabled.12`
 
 ### A2A File Parts
 
@@ -376,24 +392,29 @@ Tasks are stored in-memory (thread-safe dict). **Not persisted** — lost on res
 ## Docker Deployment
 
 ```
-┌─────────────────────────────────────────────┐
-│           docker-compose.yml                 │
-│                                              │
-│  ┌────────────────────┐  ┌────────────────┐ │
-│  │  hello-agent       │  │  pdf-agent     │ │
-│  │  python:3.12-slim  │  │  python:3.12-slim│
-│  │  :8001 → 8001      │  │  :8002 → 8002  │ │
-│  │                    │  │                │ │
-│  │  volumes:          │  │  volumes:      │ │
-│  │   agents/hello-    │  │   agents/pdf-  │ │
-│  │   agent:/app/agent │  │   agent:/app/  │ │
-│  │   (read-only)      │  │   agent (ro)   │ │
-│  └────────────────────┘  └────────────────┘ │
-│                                              │
-│  Shared: Dockerfile, subagent.py             │
-│  Config: per-agent via volume mount          │
-│  Hot-reload: edit SOUL.md or config → auto   │
-└─────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────┐
+│           docker-compose.yml                         │
+│                                                      │
+│  ┌────────────────────┐  ┌────────────────────────┐  │
+│  │  hello-agent       │  │  doc-agent             │  │
+│  │  Dockerfile (base) │  │  Dockerfile.sdk        │  │
+│  │  :8001 → 8001      │  │  :8002 → 8002          │  │
+│  │                    │  │                        │  │
+│  │  volumes:          │  │  volumes:              │  │
+│  │   agents/hello-    │  │   agents/doc-          │  │
+│  │   agent:/app/agent │  │   agent:/app/agent     │  │
+│  │   (read-only)      │  │   (read-only)          │  │
+│  │   data/hello-agent │  │   data/doc-agent       │  │
+│  │   :/app/data (rw)  │  │   :/app/data (rw)      │  │
+│  └────────────────────┘  └────────────────────────┘  │
+│                                                      │
+│  Dockerfiles:                                        │
+│   Dockerfile     — base (python:3.12-slim, no deps)  │
+│   Dockerfile.sdk — SDK-enabled (+ Node.js, claude-agent-sdk) │
+│  Shared: subagent.py                                 │
+│  Config: per-agent via volume mount                  │
+│  Hot-reload: edit SOUL.md or config → auto           │
+└──────────────────────────────────────────────────────┘
 ```
 
 ### Adding a New Agent
@@ -424,6 +445,110 @@ docker compose up --build -d
 
 ---
 
+## Claude Agent SDK Integration
+
+The doc-agent uses `Dockerfile.sdk` which includes the Claude Agent SDK. The SDK provides access to project-level skills stored in `.claude/skills/`.
+
+### How It Works
+
+```
+subagent.py startup
+       │
+       ├─ try: import claude_agent_sdk → _HAS_SDK = True
+       └─ except ImportError         → _HAS_SDK = False (base Dockerfile)
+
+Incoming file request
+       │
+       ├─ _HAS_SDK == True AND has_file?
+       │       │
+       │   Yes ▼
+       │   _build_file_prompt()     → write file to /tmp, build text prompt
+       │   _call_claude_sdk()       → Agent SDK query() with skills
+       │       └─ SDK discovers .claude/skills/ (XLSX, PDF)
+       │       └─ Claude autonomously invokes relevant skill
+       │
+       └─ No → _call_claude()       → raw Anthropic API (existing path)
+```
+
+### Skills Directory
+
+```
+.claude/skills/
+├── xlsx/
+│   ├── SKILL.md          # Spreadsheet conversion instructions
+│   ├── scripts/          # recalc.py (pandas + openpyxl)
+│   └── references/
+└── pdf/
+    ├── SKILL.md          # PDF extraction instructions
+    ├── scripts/          # extract.py (pypdf + pdfplumber)
+    └── references/
+```
+
+Skills are discovered automatically via `setting_sources=["project"]` in the SDK options.
+
+---
+
+## Memory
+
+### Cross-Conversation Memory via Claude Memory Tool
+
+Agents have persistent memory across conversations, managed autonomously by Claude via the [Memory Tool](https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/memory-tool) (beta). The LLM decides what to remember — no custom extraction logic.
+
+### How It Works
+
+```
+Request arrives at _call_claude()
+       │
+       ├─ Include memory tool in tools: [{"type": "memory_20250818", "name": "memory"}]
+       ├─ Add beta header: anthropic-beta: context-management-2025-06-27
+       │
+       ▼
+  ┌─ API call loop ──────────────────────────────────┐
+  │                                                   │
+  │  Claude responds with stop_reason                 │
+  │       │                                           │
+  │   "end_turn" → extract text, return               │
+  │       │                                           │
+  │   "tool_use" → for each tool_use block:           │
+  │       │    _handle_memory_tool(input, memories_dir)│
+  │       │    (view/create/str_replace/insert/        │
+  │       │     delete/rename)                         │
+  │       │                                           │
+  │       ├─ Append assistant message + tool_results   │
+  │       └─ Loop back to API call                     │
+  └───────────────────────────────────────────────────┘
+```
+
+### Storage
+
+Memory files are stored on disk at `data/<agent>/memories/` (mounted as writable Docker volumes):
+
+```
+data/
+├── hello-agent/
+│   └── memories/
+│       ├── user_preferences.md
+│       └── ...
+└── doc-agent/
+    └── memories/
+        └── ...
+```
+
+### SDK Path (doc-agent)
+
+The Claude Agent SDK doesn't support the memory tool directly. For SDK-based agents:
+- Before calling `_call_claude_sdk()`, memory files are read from disk and injected into the system prompt as `<memories>` context
+- This gives read access to memories during file processing
+- Write access works via text-only requests (which use `_call_claude()` with the full tool loop)
+
+### Path Security
+
+All file paths are validated to stay within `memories_dir`:
+- `../`, `..\`, and URL-encoded traversal patterns are rejected
+- Paths are resolved via `os.path.normpath()` and prefix-checked
+
+---
+
 ## Authentication
 
 All authenticated endpoints require:
@@ -446,8 +571,8 @@ set -a && source .env && set +a
 
 # Run all tests
 ./tests/hello-agent.sh     # Text, legacy, auth
-./tests/pdf-agent.sh       # PDF processing, file parts
-./tests/delegation.sh      # Cross-agent delegation + cost rollup
+./tests/doc-agent.sh        # Document processing (PDF + CSV)
+./tests/delegation.sh       # Cross-agent delegation + cost rollup
 ```
 
 ---
@@ -456,11 +581,15 @@ set -a && source .env && set +a
 
 | Decision | Rationale |
 |---|---|
-| Python stdlib only | Zero dependencies, single-file deploy, no pip |
+| Python stdlib only (core) | Zero dependencies for base agents, single-file deploy |
+| Claude Agent SDK (optional) | Official skills handle XLSX/PDF natively; conditional import with fallback |
+| Two Dockerfiles | `Dockerfile` (base, no deps) for text agents; `Dockerfile.sdk` (Node.js + SDK) for document agents |
 | Synchronous processing | Simple mental model, adequate for current scale |
 | In-memory task store | No persistence needed yet; agents are stateless workers |
 | mtime-based hot-reload | Edit SOUL.md or config without restart |
 | Shared secret auth | Simple, sufficient for internal swarm communication |
 | Delegation depth limit (3) | Prevents infinite loops in circular peer configs |
 | Cost tracking in every response | Operational visibility from day one |
+| Claude Memory Tool (beta) | LLM manages its own memory files autonomously — no custom extraction logic |
+| File-based memory storage | Simple, inspectable, survives restarts via Docker volume mounts |
 | Single `subagent.py` runtime | All agents share the same code; behavior differs via config |
