@@ -1,0 +1,12 @@
+services:
+  hello-agent:
+    build: .
+    ports:
+      - "8001:8001"
+    environment:
+      PORT: "8001"
+      ORCHESTRATOR_SECRET: "${ORCHESTRATOR_SECRET:-dev-secret}"
+      AGENT_ID: "${AGENT_ID:-hello-agent}"
+      AGENT_URL: "${AGENT_URL:-http://localhost:8001}"
+      OPENCLAW_URL: "${OPENCLAW_URL:-http://localhost:18789}"
+      OPENCLAW_TOKEN: "${OPENCLAW_TOKEN}"
